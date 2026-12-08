@@ -19,9 +19,9 @@ from mcp_server import snowflake_client, tools  # noqa: E402
 from mcp_server.snowflake_client import AGENTS  # noqa: E402
 from mcp_server.tools import QueryRejected, plan_query  # noqa: E402
 
-ANALYST = AGENTS["analyst_agent"]
-FIELD = AGENTS["field_agent"]
-VIEW = "PRESCRIBING.PRESCRIBER_DRUG_MASKED"
+ANALYST = AGENTS["market-analyst-agent"]
+FIELD = AGENTS["field-insights-agent"]
+TABLE = "PRESCRIBING.PRESCRIBER_DRUG"
 
 
 class PlanQueryTests(unittest.TestCase):
@@ -43,31 +43,31 @@ class PlanQueryTests(unittest.TestCase):
 
     def test_extracts_tables_and_columns_excluding_ctes(self):
         plan = plan_query(
-            f"WITH c AS (SELECT gnrc_name, tot_clms FROM {VIEW}) "
+            f"WITH c AS (SELECT gnrc_name, tot_clms FROM {TABLE}) "
             "SELECT gnrc_name, SUM(tot_clms) FROM c GROUP BY gnrc_name",
             ANALYST,
             100,
         )
-        self.assertEqual(plan.tables, ("PRESCRIBING.PRESCRIBER_DRUG_MASKED",))
+        self.assertEqual(plan.tables, ("PRESCRIBING.PRESCRIBER_DRUG",))
         self.assertEqual(plan.columns, ("GNRC_NAME", "TOT_CLMS"))
         self.assertEqual(plan.sensitive_columns, ())
         self.assertEqual(plan.decision, tools.ALLOW)
 
     def test_wildcards_and_positional_references_count_as_sensitive(self):
         for sql in (
-            f"SELECT * FROM {VIEW}",
-            f"SELECT v.* FROM {VIEW} v",
-            f"SELECT $1 FROM {VIEW}",
-            f"SELECT gnrc_name FROM (SELECT * FROM {VIEW})",
+            f"SELECT * FROM {TABLE}",
+            f"SELECT v.* FROM {TABLE} v",
+            f"SELECT $1 FROM {TABLE}",
+            f"SELECT gnrc_name FROM (SELECT * FROM {TABLE})",
         ):
             with self.subTest(sql=sql):
                 plan = plan_query(sql, ANALYST, 100)
                 self.assertEqual(set(plan.sensitive_columns), tools.SENSITIVE_COLUMNS)
-        count = plan_query(f"SELECT COUNT(*) FROM {VIEW}", ANALYST, 100)
+        count = plan_query(f"SELECT COUNT(*) FROM {TABLE}", ANALYST, 100)
         self.assertEqual(count.sensitive_columns, ())
 
     def test_sensitive_decision_depends_on_agent(self):
-        sql = f"SELECT prscrbr_npi, tot_clms FROM {VIEW}"
+        sql = f"SELECT prscrbr_npi, tot_clms FROM {TABLE}"
         self.assertEqual(plan_query(sql, ANALYST, 100).decision, tools.ALLOW_MASKED)
         self.assertEqual(
             plan_query(sql, FIELD, 100).decision, tools.DENY_APPROVAL_REQUIRED
@@ -115,17 +115,17 @@ class RunQueryTests(unittest.TestCase):
 
     def test_runs_limited_query_as_agent_and_logs_event(self):
         result, event = self.run_as(
-            ANALYST, f"SELECT gnrc_name, tot_clms FROM {VIEW}", "trace-1", 50
+            ANALYST, f"SELECT gnrc_name, tot_clms FROM {TABLE}", "trace-1", 50
         )
-        self.connect.assert_called_once_with(ANALYST, "trace-1", "run_query")
+        self.connect.assert_called_once_with(ANALYST, "trace-1", "run_query", approved_by=None)
         self.cursor.execute.assert_called_once_with(
-            f"SELECT gnrc_name, tot_clms FROM {VIEW} LIMIT 50"
+            f"SELECT gnrc_name, tot_clms FROM {TABLE} LIMIT 50"
         )
         self.cursor.fetchmany.assert_called_once_with(50)
         self.assertEqual(result["rows"], [["Aspirin", 3]])
         self.assertEqual(result["decision"], tools.ALLOW)
         self.assertEqual(event["status"], "ok")
-        self.assertEqual(event["agent"], "analyst_agent")
+        self.assertEqual(event["agent"], "market-analyst-agent")
         self.assertEqual(event["snowflake_user"], "SVC_ANALYST_AGENT")
         self.assertEqual(event["trace_id"], "trace-1")
         self.assertEqual(event["row_count"], 1)
@@ -136,7 +136,7 @@ class RunQueryTests(unittest.TestCase):
     def test_metadata_tools_connect_as_calling_agent_with_trace(self):
         for tool, args, tool_name in (
             (tools.list_tables, (), "list_tables"),
-            (tools.describe_table, (VIEW,), "describe_table"),
+            (tools.describe_table, (TABLE,), "describe_table"),
         ):
             with self.subTest(tool=tool_name):
                 self.connect.reset_mock()
@@ -149,7 +149,7 @@ class RunQueryTests(unittest.TestCase):
 
     def test_rejections_are_logged_and_never_reach_snowflake(self):
         for agent, sql, kwargs in (
-            (FIELD, f"SELECT prscrbr_npi FROM {VIEW}", {}),
+            (FIELD, f"SELECT prscrbr_npi FROM {TABLE}", {}),
             (ANALYST, "DROP TABLE t", {}),
             (ANALYST, "SELECT 1", {"limit": 5000}),
         ):
@@ -163,10 +163,32 @@ class RunQueryTests(unittest.TestCase):
         self.connect.assert_not_called()
 
     def test_field_agent_denial_records_policy_decision(self):
-        _, event = self.run_as(FIELD, f"SELECT prscrbr_npi, tot_clms FROM {VIEW}")
+        _, event = self.run_as(FIELD, f"SELECT prscrbr_npi, tot_clms FROM {TABLE}")
         self.assertEqual(event["decision"], tools.DENY_APPROVAL_REQUIRED)
         self.assertEqual(event["sensitive_columns"], ["PRSCRBR_NPI"])
         self.connect.assert_not_called()
+
+    def test_approved_sensitive_query_runs_and_records_approver(self):
+        sql = "SELECT prscrbr_npi FROM PRESCRIBING.PRESCRIBER_DRUG"
+        result, event = self.run_as(FIELD, sql, "trace-3", approved_by="Jane Doe")
+        self.assertEqual(result["decision"], tools.ALLOW_APPROVED)
+        self.assertEqual(result["approved_by"], "Jane Doe")
+        self.assertEqual((event["decision"], event["approved_by"]), (tools.ALLOW_APPROVED, "Jane Doe"))
+        self.connect.assert_called_once_with(FIELD, "trace-3", "run_query", approved_by="Jane Doe")
+
+    def test_approver_is_recorded_only_when_it_allowed_the_query(self):
+        for agent, sql in (
+            (ANALYST, f"SELECT prscrbr_npi FROM {TABLE}"),
+            (FIELD, "SELECT gnrc_name FROM PRESCRIBING.PRESCRIBER_DRUG"),
+        ):
+            with self.subTest(agent=agent.name, sql=sql):
+                self.connect.reset_mock()
+                result, event = self.run_as(agent, sql, approved_by="Jane Doe")
+                self.assertIsNone(result["approved_by"])
+                self.assertNotIn("approved_by", event)
+                self.assertIsNone(self.connect.call_args.kwargs["approved_by"])
+        _, event = self.run_as(FIELD, f"SELECT prscrbr_npi FROM {TABLE}", approved_by="x'; --")
+        self.assertEqual(event["status"], "rejected")
 
     def test_snowflake_errors_reach_agent_and_are_logged(self):
         self.cursor.execute.side_effect = ProgrammingError(msg="not authorized", errno=2003)
@@ -204,6 +226,15 @@ class SnowflakeClientTests(unittest.TestCase):
                         {"agent": agent.name, "trace_id": "trace-1", "tool": "run_query"},
                     )
                     self.assertNotIn(" ", tag)
+        self.assertEqual(
+            json.loads(snowflake_client.query_tag(FIELD, "trace-1", "run_query", "Jane Doe")),
+            {
+                "agent": FIELD.name,
+                "trace_id": "trace-1",
+                "tool": "run_query",
+                "approved_by": "Jane Doe",
+            },
+        )
 
     def test_missing_agent_key_does_not_fall_back_to_another_user(self):
         with (
@@ -214,6 +245,20 @@ class SnowflakeClientTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Private key for SVC_FIELD_AGENT not found"):
                 snowflake_client.connect(FIELD, "trace-1", "run_query")
             connect.assert_not_called()
+
+    def test_uses_configured_private_key_file(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {"SNOWFLAKE_ACCOUNT": "acct", "AGENT_PRIVATE_KEY_FILE": "elsewhere/field.p8"},
+            ),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(snowflake_client.snowflake.connector, "connect") as connect,
+        ):
+            snowflake_client.connect(FIELD, "trace-1", "run_query")
+        self.assertEqual(
+            connect.call_args.kwargs["private_key_file"], str(Path("elsewhere/field.p8"))
+        )
 
 
 @unittest.skipUnless(
@@ -233,7 +278,7 @@ class InspectorQueryHistoryTests(unittest.TestCase):
         trace_id = str(uuid4())
         calls = {
             "list_tables": {},
-            "describe_table": {"table": VIEW},
+            "describe_table": {"table": TABLE},
             "run_query": {"sql": "SELECT 1"},
         }
         query_ids = {}
@@ -252,7 +297,7 @@ class InspectorQueryHistoryTests(unittest.TestCase):
                 "--format",
                 "json",
                 "-e",
-                "AGENT_NAME=analyst_agent",
+                "AGENT_NAME=market-analyst-agent",
                 "-e",
                 f"PYTHONPATH={root / 'backend' / 'src'}",
             ]

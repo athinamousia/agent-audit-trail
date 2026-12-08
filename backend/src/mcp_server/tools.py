@@ -29,10 +29,12 @@ ALL_COLUMNS = "*"
 
 ALLOW = "allow"
 ALLOW_MASKED = "allow_masked"
+ALLOW_APPROVED = "allow_approved"
 DENY_APPROVAL_REQUIRED = "deny_approval_required"
 
 AUDIT_LOGGER = logging.getLogger("agent_audit")
 TRACE_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+APPROVER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
 IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 FORBIDDEN_NODES = (exp.DML, exp.DDL, exp.Command, exp.Drop, exp.Into)
 
@@ -51,7 +53,9 @@ class QueryPlan:
     row_limit: int
 
 
-def plan_query(sql: str, agent: AgentIdentity, row_limit: int) -> QueryPlan:
+def plan_query(
+    sql: str, agent: AgentIdentity, row_limit: int, approved_by: str | None = None
+) -> QueryPlan:
     """Validate a query and work out what it touches, the decision, and the SQL to run."""
     try:
         statements = sqlglot.parse(sql, read="snowflake")
@@ -76,16 +80,22 @@ def plan_query(sql: str, agent: AgentIdentity, row_limit: int) -> QueryPlan:
         tables=tables,
         columns=tuple(sorted(columns)),
         sensitive_columns=tuple(sorted(sensitive)),
-        decision=decide(agent, sensitive),
+        decision=decide(agent, sensitive, approved_by),
         row_limit=row_limit,
     )
 
 
-def decide(agent: AgentIdentity, sensitive_columns: frozenset[str] | set[str]) -> str:
+def decide(
+    agent: AgentIdentity,
+    sensitive_columns: frozenset[str] | set[str],
+    approved_by: str | None = None,
+) -> str:
     if not sensitive_columns:
         return ALLOW
     if agent.sensitive_access == "masked":
         return ALLOW_MASKED
+    if approved_by:
+        return ALLOW_APPROVED
     return DENY_APPROVAL_REQUIRED
 
 
@@ -244,7 +254,10 @@ def describe_table(table: str, trace_id: str | None = None) -> dict[str, Any]:
 
 
 def run_query(
-    sql: str, trace_id: str | None = None, limit: int = DEFAULT_ROW_LIMIT
+    sql: str,
+    trace_id: str | None = None,
+    limit: int = DEFAULT_ROW_LIMIT,
+    approved_by: str | None = None,
 ) -> dict[str, Any]:
     """Run one read-only SELECT as this agent's own Snowflake service account.
 
@@ -255,6 +268,8 @@ def run_query(
         sql: A single SELECT statement in Snowflake SQL.
         trace_id: Optional ID that links this call to an agent trace; generated if omitted.
         limit: Maximum rows to return (1-1000, default 100).
+        approved_by: Reviewer who approved a sensitive query. Set by the agent
+            runtime after human approval, never by the model.
     """
     agent = current_agent()
     trace_id = _resolve_trace_id(trace_id)
@@ -262,7 +277,9 @@ def run_query(
         event["sql_sha256"] = hashlib.sha256(sql.encode()).hexdigest()
         if not 1 <= limit <= MAX_ROW_LIMIT:
             raise QueryRejected(f"limit must be between 1 and {MAX_ROW_LIMIT}")
-        plan = plan_query(sql, agent, limit)
+        if approved_by is not None and not APPROVER_PATTERN.fullmatch(approved_by):
+            raise QueryRejected("approved_by must be 1-64 letters, digits, spaces, or ._@-")
+        plan = plan_query(sql, agent, limit, approved_by)
         event.update(
             tables=list(plan.tables),
             columns=list(plan.columns),
@@ -275,7 +292,11 @@ def run_query(
                 "Query touches sensitive columns "
                 f"({', '.join(plan.sensitive_columns)}) and requires human approval"
             )
-        with connect(agent, trace_id, "run_query") as connection:
+        # Record the approver only when the approval is what allowed the query.
+        approver = approved_by if plan.decision == ALLOW_APPROVED else None
+        if approver:
+            event["approved_by"] = approver
+        with connect(agent, trace_id, "run_query", approved_by=approver) as connection:
             cursor = connection.cursor()
             cursor.execute(plan.sql)
             rows = cursor.fetchmany(plan.row_limit)
@@ -285,6 +306,7 @@ def run_query(
     return {
         "trace_id": trace_id,
         "decision": plan.decision,
+        "approved_by": approver,
         "tables": list(plan.tables),
         "sensitive_columns": list(plan.sensitive_columns),
         "columns": columns,

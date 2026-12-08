@@ -56,23 +56,34 @@ streams may become stale. Use a dedicated raw-data destination.
 
 The prescriber NPI, organization/last name, and first name are tagged
 `SENSITIVE` and protected by the `PRESCRIBER_IDENTITY_MASK` masking policy.
-The policy reveals values only when `CURRENT_ROLE()` is `ACCOUNTADMIN`, and
-returns NULL for other roles. `sql\protect_prescriber_identity.sql` contains
+The policy reveals values only when `CURRENT_ROLE()` is `ACCOUNTADMIN` or
+`FIELD_AGENT_ROLE`, and returns NULL for other roles. `sql\protect_prescriber_identity.sql` contains
 the one-time setup for a table that is not yet protected; it deliberately
 does not replace existing governance objects.
 
-The analyst agent and human analyst roles use
-`AGENT_OBSERVABILITY.PRESCRIBING.PRESCRIBER_DRUG_MASKED`, a secure view that
-returns NULL for the prescriber NPI, organization/last name, and first name.
-It retains other attributes such as city and specialty, which can still make
-individuals identifiable in some circumstances. Neither role should receive
-SELECT on the raw table.
+The analyst agent and human analyst roles read the same raw
+`AGENT_OBSERVABILITY.PRESCRIBING.PRESCRIBER_DRUG` table, and the masking policy
+returns NULL for its prescriber NPI, organization/last name, and first name. The
+policy is the only control on those columns, so changes to it change what every
+role sees. Other attributes such as city and specialty stay visible and can
+still make individuals identifiable in some circumstances.
 
-After loading the table, run `sql\grant_masked_prescribing.sql` as the table
-owner if the view has not already been created. The script intentionally fails
-if the view already exists; inspect existing grants and the view before changing
-it. The field agent has no prescribing access until an approval mechanism is
-implemented.
+After loading and protecting the table, run `sql\grant_analyst_prescribing.sql`
+as `ACCOUNTADMIN`. It grants both analyst roles access to the table and drops
+the earlier `PRESCRIBER_DRUG_MASKED` secure view, which duplicated the policy.
+Check a role's effective masking without logging in as it:
+
+```sql
+EXECUTE USING POLICY_CONTEXT(CURRENT_ROLE => 'ANALYST_AGENT_ROLE')
+AS SELECT PRSCRBR_NPI, PRSCRBR_FIRST_NAME, PRSCRBR_LAST_ORG_NAME
+FROM AGENT_OBSERVABILITY.PRESCRIBING.PRESCRIBER_DRUG LIMIT 10;
+```
+
+The field insights agent (`FIELD_AGENT_ROLE`) reads the same table with
+identity columns unmasked. Run `sql\grant_field_insights.sql` as `ACCOUNTADMIN`
+to grant it and to allow the role in the masking policy. Snowflake does not limit
+that role further; the MCP server and agent require human approval before each
+query that touches identity columns (see below).
 
 The monitoring role has access to four secure views in the MONITORING schema:
 `QUERY_HISTORY_REDACTED`, `ACCESS_HISTORY_REDACTED`,
@@ -94,33 +105,96 @@ interactive sign-in needs a separately configured authentication method.
 - `describe_table`: columns of `SCHEMA.TABLE`, with sensitive columns flagged.
 - `run_query`: a governed, read-only query.
 
-Run one server process per agent. `AGENT_NAME` (`analyst_agent` or
-`field_agent`) fixes the identity; agents cannot choose it per call:
+Run one server process per agent. `AGENT_NAME` (`market-analyst-agent` or
+`field-insights-agent`) fixes the identity; agents cannot choose it per call:
 
 ```powershell
-$env:PYTHONPATH = "backend\src"; $env:AGENT_NAME = "analyst_agent"
+$env:PYTHONPATH = "backend\src"; $env:AGENT_NAME = "market-analyst-agent"
 uv run python -m mcp_server.server
 ```
 
 Each call connects as the agent's own service account (`SVC_ANALYST_AGENT` or
-`SVC_FIELD_AGENT`) using its key from `AGENT_KEY_DIR` (default
-`~\.snowflake\agent-audit-trail`) and `SNOWFLAKE_ACCOUNT` from `.env`. The
-Snowflake `QUERY_TAG` is set to the agent name, trace ID, and tool, and
-statements time out after 60 seconds.
+`SVC_FIELD_AGENT`) using the key in `AGENT_PRIVATE_KEY_FILE`, or otherwise
+`<user>.p8` in `AGENT_KEY_DIR` (default `~\.snowflake\agent-audit-trail`), and
+`SNOWFLAKE_ACCOUNT` from `.env`. The
+Snowflake `QUERY_TAG` is set to the agent name, trace ID, tool, and approver
+when there is one, and statements time out after 60 seconds.
 
 `run_query` parses the SQL with sqlglot and rejects anything other than one
 SELECT (including `SELECT ... INTO`). It records the tables and columns
 touched; `SELECT *`, `t.*`, and positional references (`$1`) count as touching
-every column. Queries touching the prescriber NPI or name columns are recorded
-as `allow_masked` for the analyst agent (Snowflake masks the values) and are
-denied as `deny_approval_required` for the field agent until app approval exists.
+every column. For queries touching the prescriber NPI or name columns:
+
+- The market analyst gets `allow_masked`: the query runs and Snowflake returns
+  the names as NULL.
+- The field insights agent gets `deny_approval_required` unless `approved_by`
+  names a reviewer. With one, it gets `allow_approved`: the query runs with real
+  values, and the approver is recorded in the audit line, the result, and the
+  query tag. `approved_by` is ignored when it does not change the decision.
+
+The server trusts `approved_by` from its client. The agent runtime sets it only
+after a human approves, and the model cannot set it (see Agents).
 Results are capped by a `LIMIT` of `limit` rows (default 100, max 1000); an
 existing smaller limit is kept.
 
 Every call writes one JSON audit line to stderr with the agent, Snowflake user,
-trace ID, status, decision, tables, columns, row count, latency, and Snowflake
-query ID. The SQL text is not logged, only its SHA-256 hash, because literals
+trace ID, status, decision, approver, tables, columns, row count, latency, and
+Snowflake query ID. The SQL text is not logged, only its SHA-256 hash, because literals
 may contain sensitive values.
+
+## Agents
+
+`backend\src\agents` contains LangGraph agents backed by Anthropic Claude.
+
+- `profiles.py` defines `AgentProfile` (`name`, `snowflake_user`,
+  `private_key_file`, `system_prompt`, `needs_approval`) and two profiles:
+  `market-analyst-agent` (`SVC_ANALYST_AGENT`; the policy masks prescriber
+  names) and `field-insights-agent` (`SVC_FIELD_AGENT`; real names after approval).
+  Both query the same table. Key files default to
+  `<user>.p8` in `AGENT_KEY_DIR`, which must be set in the environment rather than
+  `.env`, because the profiles are built when the module is imported.
+- `graph.py` turns a profile into a working agent: `build_agent(profile)` starts
+  the MCP server as that profile (passing its name and key file), loads the three
+  tools through the LangChain MCP adapter, and returns a compiled graph.
+  `build_agent` fails if the profile disagrees with the server's user or
+  approval policy.
+
+The graph is a loop around the model: `START -> model -> tools -> model -> ...
+-> END`. The model gets the profile's system prompt, the question, and the tool
+list; when it calls a tool, the result returns to the model, and the loop
+continues until it replies without a tool call. That reply is the answer.
+
+The MCP client is `langchain.mcp.MCPAdapter`, the official replacement for
+`MultiServerMCPClient` from the archived `langchain-mcp-adapters` package,
+which does not support the MCP SDK v2 used by the server. One server process per
+agent serves every tool call. It is still in beta and emits a
+`LangChainBetaWarning` on import.
+
+`ask(agent, question)` runs one question under one trace ID (generated or
+passed). The tools node sets that ID on every tool call, overriding any value
+from the model, so the audit log and Snowflake `QUERY_TAG` of every query in the
+run share it. The model never sees the `trace_id` and `approved_by` arguments.
+
+For a profile with `needs_approval`, the tools node checks each `run_query` with
+the server's own SQL analysis. A query touching identity columns pauses the run
+with a LangGraph interrupt that carries the agent, trace ID, SQL, and sensitive
+columns. `ask` passes it to its `approve` callback. If approved, the run resumes
+and the query runs with `approved_by` set to the reviewer. Otherwise, the model
+receives a denial, and the query never runs. Without an `approve` callback,
+`ask` denies these queries. The command-line tool asks at the terminal and
+records your OS user name as the approver.
+
+Set `ANTHROPIC_API_KEY` in `.env`; `AGENT_MODEL` optionally overrides the
+default model (`claude-sonnet-5-5`):
+
+```powershell
+$env:PYTHONPATH = "backend\src"
+uv run python -m agents.graph --profile market-analyst-agent "What are the top drugs by cost?"
+uv run python -m agents.graph --profile field-insights-agent "Who are the top 3 prescribers of Lisinopril?"
+```
+
+The answer is printed to stdout. Approval prompts, the trace ID, and audit lines
+go to stderr. Runs are checkpointed in memory so that they can pause and resume.
 
 ## Tests
 
@@ -128,11 +202,15 @@ may contain sensitive values.
 uv run python -m unittest discover -s tests -v
 ```
 
-The Snowflake masking integration test is opt-in. It connects as the analyst
-agent and as the `SNOWFLAKE_USER` configured in `.env` with the `ACCOUNTADMIN`
-role, and compares non-NULL identity-column counts in the masked view and raw
-table. The table must contain non-NULL data in each identity column. Configure
-the analyst key and privileged user's authentication before running:
+The Snowflake masking integration test is opt-in. As the `SNOWFLAKE_USER` in
+`.env` with `ACCOUNTADMIN`, it uses `EXECUTE USING POLICY_CONTEXT` to check the
+policy for each role. Identities must be visible to `ACCOUNTADMIN` and
+`FIELD_AGENT_ROLE`, and NULL for `ANALYST_AGENT_ROLE`, `HUMAN_ANALYST_ROLE`, and
+`PUBLIC`. It then logs in as each agent and checks that each gets what the
+policy predicts for its role. These logins also check grants and other access
+paths, which `POLICY_CONTEXT` cannot. The table must contain non-NULL data in
+each identity column. Configure the agent keys and privileged user's
+authentication before running:
 
 ```powershell
 $env:RUN_SNOWFLAKE_INTEGRATION = "1"
@@ -151,3 +229,27 @@ uv run python -m unittest discover -s tests -p test_mcp_tools.py -v
 
 The test calls all three tools using the Inspector CLI and checks their exact
 query IDs and tags in the analyst user's Snowflake query history.
+
+`tests\test_agent_graph.py` uses a scripted model to check the model-tools loop,
+trace ID handling, approval pauses, and profile consistency with the server.
+With `RUN_SNOWFLAKE_INTEGRATION=1`, it also runs both profiles against the real
+MCP server with a scripted model (no Anthropic key needed). The market analyst
+gets the run's trace ID from all three tools. The field insights agent's
+identity query is denied without approval and returns real names with it.
+
+`AgentAnswerTests` in the same file asks both agents real questions with Claude.
+It costs API tokens, so it is opt-in and needs `ANTHROPIC_API_KEY` in `.env`:
+
+```powershell
+$env:RUN_LLM_INTEGRATION = "1"
+uv run python -m unittest discover -s tests -p test_agent_graph.py -v
+```
+
+Expected answers are computed from Snowflake at run time:
+
+1. Top 3 generic drugs by total cost: both agents name them, with no approval.
+2. Top 3 specialties for Atorvastatin Calcium by claims: both agents name them,
+   with no approval.
+3. Top 3 prescribers of Atorvastatin Calcium: the analyst says the names are
+   masked and returns none. The field insights agent pauses for approval, which
+   the test grants, and then names all three.

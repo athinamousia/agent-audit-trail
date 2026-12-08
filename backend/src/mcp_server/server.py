@@ -1,7 +1,7 @@
 """Start the governed Snowflake MCP server for one agent identity.
 
 Run one server process per agent, for example:
-    $env:PYTHONPATH = "backend\\src"; $env:AGENT_NAME = "analyst_agent"
+    $env:PYTHONPATH = "backend\\src"; $env:AGENT_NAME = "market-analyst-agent"
     uv run python -m mcp_server.server
 """
 

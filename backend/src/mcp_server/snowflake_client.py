@@ -29,9 +29,11 @@ class AgentIdentity:
 AGENTS = {
     agent.name: agent
     for agent in (
-        AgentIdentity("analyst_agent", "SVC_ANALYST_AGENT", "ANALYST_AGENT_ROLE", "masked"),
         AgentIdentity(
-            "field_agent", "SVC_FIELD_AGENT", "FIELD_AGENT_ROLE", "approval_required"
+            "market-analyst-agent", "SVC_ANALYST_AGENT", "ANALYST_AGENT_ROLE", "masked"
+        ),
+        AgentIdentity(
+            "field-insights-agent", "SVC_FIELD_AGENT", "FIELD_AGENT_ROLE", "approval_required"
         ),
     )
 }
@@ -49,21 +51,30 @@ def current_agent() -> AgentIdentity:
         ) from None
 
 
-def query_tag(agent: AgentIdentity, trace_id: str, tool: str) -> str:
-    return json.dumps(
-        {"agent": agent.name, "trace_id": trace_id, "tool": tool},
-        separators=(",", ":"),
-    )
+def query_tag(
+    agent: AgentIdentity, trace_id: str, tool: str, approved_by: str | None = None
+) -> str:
+    tag = {"agent": agent.name, "trace_id": trace_id, "tool": tool}
+    if approved_by:
+        tag["approved_by"] = approved_by
+    return json.dumps(tag, separators=(",", ":"))
 
 
-def connect(agent: AgentIdentity, trace_id: str, tool: str) -> SnowflakeConnection:
+def default_key_file(user: str) -> Path:
+    key_dir = Path(os.environ.get("AGENT_KEY_DIR") or DEFAULT_KEY_DIR)
+    return key_dir / f"{user.lower()}.p8"
+
+
+def connect(
+    agent: AgentIdentity, trace_id: str, tool: str, approved_by: str | None = None
+) -> SnowflakeConnection:
     account = os.environ.get("SNOWFLAKE_ACCOUNT")
     if not account:
         raise ValueError("Set SNOWFLAKE_ACCOUNT")
-    key_dir = Path(os.environ.get("AGENT_KEY_DIR") or DEFAULT_KEY_DIR)
-    key_path = key_dir / f"{agent.user.lower()}.p8"
+    configured_key = os.environ.get("AGENT_PRIVATE_KEY_FILE")
+    key_path = Path(configured_key) if configured_key else default_key_file(agent.user)
     if not key_path.is_file():
-        raise ValueError(f"Private key for {agent.user} not found in {key_dir}")
+        raise ValueError(f"Private key for {agent.user} not found: {key_path}")
     return snowflake.connector.connect(
         account=account,
         user=agent.user,
@@ -73,7 +84,7 @@ def connect(agent: AgentIdentity, trace_id: str, tool: str) -> SnowflakeConnecti
         authenticator="SNOWFLAKE_JWT",
         private_key_file=str(key_path),
         session_parameters={
-            "QUERY_TAG": query_tag(agent, trace_id, tool),
+            "QUERY_TAG": query_tag(agent, trace_id, tool, approved_by),
             "STATEMENT_TIMEOUT_IN_SECONDS": STATEMENT_TIMEOUT_SECONDS,
         },
         login_timeout=30,
