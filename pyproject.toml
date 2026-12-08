@@ -3,7 +3,12 @@ name = "agent-audit-trail"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "langchain-anthropic>=1.9.0",
+    "langchain-mcp-adapters>=0.3.1",
+    "langgraph>=1.2.25",
+    "mcp>=2.3.0",
     "python-dotenv>=1.0",
     "requests>=2.32",
     "snowflake-snowpark-python>=1.30",
+    "sqlglot>=30.39.0",
 ]

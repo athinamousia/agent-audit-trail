@@ -86,8 +86,68 @@ unencrypted files in the local Windows-user-restricted key directory; protect
 them and do not commit them. The human user's key supports client authentication;
 interactive sign-in needs a separately configured authentication method.
 
+## MCP server
+
+`backend\src\mcp_server` exposes three tools to agents over stdio:
+
+- `list_tables`: tables and views the agent's role can access.
+- `describe_table`: columns of `SCHEMA.TABLE`, with sensitive columns flagged.
+- `run_query`: a governed, read-only query.
+
+Run one server process per agent. `AGENT_NAME` (`analyst_agent` or
+`field_agent`) fixes the identity; agents cannot choose it per call:
+
+```powershell
+$env:PYTHONPATH = "backend\src"; $env:AGENT_NAME = "analyst_agent"
+uv run python -m mcp_server.server
+```
+
+Each call connects as the agent's own service account (`SVC_ANALYST_AGENT` or
+`SVC_FIELD_AGENT`) using its key from `AGENT_KEY_DIR` (default
+`~\.snowflake\agent-audit-trail`) and `SNOWFLAKE_ACCOUNT` from `.env`. The
+Snowflake `QUERY_TAG` is set to the agent name, trace ID, and tool, and
+statements time out after 60 seconds.
+
+`run_query` parses the SQL with sqlglot and rejects anything other than one
+SELECT (including `SELECT ... INTO`). It records the tables and columns
+touched; `SELECT *`, `t.*`, and positional references (`$1`) count as touching
+every column. Queries touching the prescriber NPI or name columns are recorded
+as `allow_masked` for the analyst agent (Snowflake masks the values) and are
+denied as `deny_approval_required` for the field agent until app approval exists.
+Results are capped by a `LIMIT` of `limit` rows (default 100, max 1000); an
+existing smaller limit is kept.
+
+Every call writes one JSON audit line to stderr with the agent, Snowflake user,
+trace ID, status, decision, tables, columns, row count, latency, and Snowflake
+query ID. The SQL text is not logged, only its SHA-256 hash, because literals
+may contain sensitive values.
+
 ## Tests
 
 ```powershell
 uv run python -m unittest discover -s tests -v
 ```
+
+The Snowflake masking integration test is opt-in. It connects as the analyst
+agent and as the `SNOWFLAKE_USER` configured in `.env` with the `ACCOUNTADMIN`
+role, and compares non-NULL identity-column counts in the masked view and raw
+table. The table must contain non-NULL data in each identity column. Configure
+the analyst key and privileged user's authentication before running:
+
+```powershell
+$env:RUN_SNOWFLAKE_INTEGRATION = "1"
+uv run python -m unittest discover -s tests -p test_snowflake_masking_integration.py -v
+```
+
+The MCP Inspector query-history test is also opt-in. With Node.js 22.19 or later,
+the analyst key, and the Snowflake account configured, run:
+
+```powershell
+npm install --prefix "$env:TEMP\mcp-inspector" --no-save --no-package-lock @modelcontextprotocol/inspector@2.13.0
+$env:RUN_SNOWFLAKE_INTEGRATION = "1"
+$env:MCP_INSPECTOR_JS = "$env:TEMP\mcp-inspector\node_modules\@modelcontextprotocol\inspector\clients\launcher\build\index.js"
+uv run python -m unittest discover -s tests -p test_mcp_tools.py -v
+```
+
+The test calls all three tools using the Inspector CLI and checks their exact
+query IDs and tags in the analyst user's Snowflake query history.
