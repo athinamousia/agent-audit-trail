@@ -14,6 +14,7 @@ from mcp.server.mcpserver import MCPServer
 
 from mcp_server import tools
 from mcp_server.snowflake_client import current_agent
+from telemetry.tracing import configure_tracing
 
 
 def build_server() -> MCPServer:
@@ -33,6 +34,7 @@ def build_server() -> MCPServer:
 
 def main() -> None:
     load_dotenv(Path(__file__).resolve().parents[3] / ".env")
+    configure_tracing("agent-audit-mcp-server")
     # stdout carries the MCP protocol, so all logs go to stderr.
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
     logging.getLogger("snowflake").setLevel(logging.WARNING)

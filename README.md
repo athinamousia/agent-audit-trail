@@ -127,13 +127,19 @@ every column. For queries touching the prescriber NPI or name columns:
 
 - The market analyst gets `allow_masked`: the query runs and Snowflake returns
   the names as NULL.
-- The field insights agent gets `deny_approval_required` unless `approved_by`
-  names a reviewer. With one, it gets `allow_approved`: the query runs with real
-  values, and the approver is recorded in the audit line, the result, and the
-  query tag. `approved_by` is ignored when it does not change the decision.
+- The field insights agent gets `deny_approval_required` unless it passes an
+  `approval_id`. The server then looks the decision up itself, read-only, in the
+  decisions database (`AGENT_DECISIONS_DB`, set by the agent). It runs the query
+  (`allow_approved`) only if the decision is an approval for the same agent and
+  trace, the SHA-256 hash of the exact SQL it is about to run (after the row
+  limit is applied) matches the approved hash, and the approval has not expired.
+  Otherwise, the query is rejected with `deny_approval_invalid` and a reason. The
+  reviewer is recorded in the audit line, the result, and the query tag, marked
+  as self-declared (`approver_verified: false`). `approval_id` is ignored when it
+  does not change the decision.
 
-The server trusts `approved_by` from its client. The agent runtime sets it only
-after a human approves, and the model cannot set it (see Agents).
+The client never says who approved; it can only name an approval that a
+reviewer recorded. The model cannot set `approval_id` (see Agents).
 Results are capped by a `LIMIT` of `limit` rows (default 100, max 1000); an
 existing smaller limit is kept.
 
@@ -159,10 +165,11 @@ may contain sensitive values.
   `build_agent` fails if the profile disagrees with the server's user or
   approval policy.
 
-The graph is a loop around the model: `START -> model -> tools -> model -> ...
--> END`. The model gets the profile's system prompt, the question, and the tool
-list; when it calls a tool, the result returns to the model, and the loop
-continues until it replies without a tool call. That reply is the answer.
+The graph is a loop around the model: `START -> model -> review -> tools ->
+model -> ... -> END`. The model gets the profile's system prompt, the question,
+and the tool list; when it calls a tool, the result returns to the model, and the
+loop continues until it replies without a tool call. That reply is the answer.
+The review step only acts for profiles that need approval (see Approvals).
 
 The MCP client is `langchain.mcp.MCPAdapter`, the official replacement for
 `MultiServerMCPClient` from the archived `langchain-mcp-adapters` package,
@@ -173,28 +180,150 @@ agent serves every tool call. It is still in beta and emits a
 `ask(agent, question)` runs one question under one trace ID (generated or
 passed). The tools node sets that ID on every tool call, overriding any value
 from the model, so the audit log and Snowflake `QUERY_TAG` of every query in the
-run share it. The model never sees the `trace_id` and `approved_by` arguments.
+run share it. The model never sees the `trace_id` and `approval_id` arguments.
 
-For a profile with `needs_approval`, the tools node checks each `run_query` with
-the server's own SQL analysis. A query touching identity columns pauses the run
-with a LangGraph interrupt that carries the agent, trace ID, SQL, and sensitive
-columns. `ask` passes it to its `approve` callback. If approved, the run resumes
-and the query runs with `approved_by` set to the reviewer. Otherwise, the model
-receives a denial, and the query never runs. Without an `approve` callback,
-`ask` denies these queries. The command-line tool asks at the terminal and
-records your OS user name as the approver.
+### Approvals
+
+The graph is `model -> review -> tools -> model`. For a profile with
+`needs_approval` (the field insights agent), the review node checks the model's
+`run_query` calls with the server's own SQL analysis. If any touch identity
+columns, it pauses the run once with a LangGraph `interrupt`, covering all of
+them, before any tool runs. The run's state is saved by the LangGraph
+checkpointer under the trace ID.
+
+Approval state lives in `AGENT_STATE_DIR` (default `.agent_state\`), in two
+parts with different writers (`mcp_server\approvals.py`):
+
+- `runs\` holds the agent's checkpoints and approval requests. For each paused
+  query, the agent records a request with the normalized SQL, its SHA-256 hash,
+  the sensitive columns and tables, the user who asked, and an expiry 15 minutes
+  later.
+- `decisions\decisions.sqlite` is written only by the approver: the `approve`
+  and `deny` commands (`handle_decision`), or a future approval API, using
+  `DecisionWriter`. The agent and the MCP server open it read-only
+  (`DecisionReader`, SQLite `mode=ro`), so SQLite rejects any write from them.
+
+When recording a decision, the approver checks these rules:
+
+- A reviewer name is required.
+- An approval is refused if the reviewer matches the user who asked
+  (case-insensitive), if the request has expired, if it was already decided,
+  or if its SQL no longer matches its hash.
+- The decision stores the hash of the SQL shown to the reviewer.
+- It expires when the request does (15 minutes after the request at most).
+- The reviewer is stored as unverified.
+
+`resume` then reads the decisions. When the run has none left undecided, it
+resumes the graph from the checkpoint. Approved queries run with their
+`approval_id`, which the MCP server checks as described above. For denied
+queries, the model receives a denial, and the query never runs. A run that is
+waiting cannot take a new question.
+
+- `start(agent, question, requests=..., requested_by=...)` returns either an
+  answer (`status="completed"`) or the pending requests
+  (`status="pending_approval"`).
+- `ask(agent, question, approve=...)` settles requests immediately through a
+  callback that plays the reviewer (default: deny). It records decisions and
+  resumes the run the same way.
+- `persistent_state()` opens the state, so a run paused in one process can be
+  resumed in another.
+- `handle_request` and `handle_decision` wrap these for a request (a CLI call or
+  a future API endpoint) and add the request span.
 
 Set `ANTHROPIC_API_KEY` in `.env`; `AGENT_MODEL` optionally overrides the
 default model (`claude-sonnet-5-5`):
 
 ```powershell
 $env:PYTHONPATH = "backend\src"
-uv run python -m agents.graph --profile market-analyst-agent "What are the top drugs by cost?"
-uv run python -m agents.graph --profile field-insights-agent "Who are the top 3 prescribers of Lisinopril?"
+uv run python -m agents.graph ask --profile market-analyst-agent "What are the top drugs by cost?"
+uv run python -m agents.graph ask --profile field-insights-agent "Who are the top 3 prescribers of Lisinopril?"
+# The field insights run pauses and prints its approval IDs; they expire after 15 minutes.
+uv run python -m agents.graph approvals                              # pending (--all for decided and expired)
+uv run python -m agents.graph approve <id> --reviewer "Jane Doe"     # required; not your own request
+uv run python -m agents.graph deny <id> --reviewer "Jane Doe" --reason "not needed"
 ```
 
-The answer is printed to stdout. Approval prompts, the trace ID, and audit lines
-go to stderr. Runs are checkpointed in memory so that they can pause and resume.
+`ask` records your OS user name as the requester. `ask --interactive` asks for a
+decision and a reviewer name at the terminal instead of storing the request for
+later. Answers are printed to stdout. Approval prompts, the trace ID, and audit
+lines go to stderr.
+
+**Known limitation:** approver identity is not verified. Approvals are bound to
+the exact query and expire, the agent cannot write approvals, and self-approval
+is blocked. The reviewer's name is self-declared and recorded as unverified. The
+field agent's Snowflake role can read unmasked data, so the approval is enforced
+in the application only. In production, reviewers would authenticate through
+single sign-on and the unmasked credential would be held by the approval
+service.
+
+The decisions database is read-only to the agent because the agent opens it that
+way. The agent, MCP server, and approve command run as the same OS user here, so
+the file system does not prevent other code from writing it. Separate OS
+accounts or an approval service would.
+
+## Tracing
+
+`backend\src\telemetry\tracing.py` sets up OpenTelemetry for the agents and the
+MCP server. Each request produces one trace:
+
+```text
+request                              (enduser.id, agent, ask/approve/deny)
+└─ invoke_agent <agent>               (trace ID, tokens, tool calls, pending approvals)
+   ├─ chat <model>                    (model, input/output tokens, finish reason, requested tools)
+   ├─ review_tool_calls               (pending/decided, sensitive columns, tables, counts)
+   └─ execute_tool <tool>             (tool, approval status, approver, decision, tables, rows)
+      └─ tools/call <tool>            (MCP client and server spans, across processes)
+         └─ snowflake.query <tool>    (Snowflake user and role, tables, columns, sensitive
+                                       columns, policy decision, approver, rows, query ID, status)
+```
+
+Every span records `audit.latency_ms`. Failed spans have status `ERROR`, an
+`error.type` (`RuntimeError`, `ProgrammingError`, `tool_error`, `rejected`, or
+`approval_denied`), and, for exceptions, an exception event. A pause for
+approval leaves a `review_tool_calls` span with `audit.approval.status=pending`;
+it is not an error. The resumed run is a new `invoke_agent` span under the paused
+one, in the same trace. It is restored from the stored approval, even if another
+process resumes it. It carries an `approval` event for each decision.
+Names follow the OpenTelemetry GenAI
+and database conventions where they exist (`gen_ai.*`, `db.*`). Fields specific
+to this project use `audit.*` and `snowflake.*`. Spans never include SQL text or
+result values.
+
+The FastMCP client puts the trace context in each MCP request's `_meta`. The MCP
+server continues the trace, so its Snowflake spans nest under the agent's tool
+spans. The run's audit trace ID defaults to the OpenTelemetry trace ID, so audit
+log lines and Snowflake `QUERY_TAG` values can be joined with traces.
+
+Tracing is off until an exporter is set. The agent passes these settings to its
+MCP server:
+
+- `OTEL_EXPORTER_OTLP_ENDPOINT`: export over OTLP/HTTP, for example to Jaeger
+  (`http://localhost:4318`) or an OpenTelemetry Collector.
+- `AGENT_AUDIT_TRACES_FILE`: append spans to a file, one JSON object per line.
+- `OTEL_TRACES_EXPORTER=console`: print spans to stderr.
+
+The agent reports as `agent-audit-agent` and the server as
+`agent-audit-mcp-server`. Requests that call `handle_request` get the request
+span. The command-line tool uses it and records your OS user name as
+`enduser.id`.
+
+The reviewer's name is written into the trace with a second attribute marking
+it as self-declared:
+
+- `request` span of `approve`/`deny`, and `approval` events on the resumed run:
+  `audit.reviewer` and `audit.reviewer.self_declared=true`, with the approval ID,
+  status, requester, and expiry.
+- `execute_tool` and `snowflake.query` spans of an approved query:
+  `audit.approved_by` and `audit.approved_by.self_declared=true`, with
+  `audit.approval.id`.
+
+```powershell
+docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318"
+$env:PYTHONPATH = "backend\src"
+uv run python -m agents.graph ask --profile field-insights-agent "Who are the top 3 prescribers of Lisinopril?"
+# Open http://localhost:16686 and search for the printed trace_id.
+```
 
 ## Tests
 
@@ -235,7 +364,24 @@ trace ID handling, approval pauses, and profile consistency with the server.
 With `RUN_SNOWFLAKE_INTEGRATION=1`, it also runs both profiles against the real
 MCP server with a scripted model (no Anthropic key needed). The market analyst
 gets the run's trace ID from all three tools. The field insights agent's
-identity query is denied without approval and returns real names with it.
+identity query is denied without approval and returns real names with it. A
+stored approval is resumed by a separate request, using a fresh event loop and
+MCP server process, from SQLite state. The requester's own approval is refused;
+another reviewer's approval runs the query, and the real server reports the
+approval ID and the self-declared reviewer.
+
+`PendingApprovalTests` covers the request store, the decision rules, and resuming:
+- the stored request's SQL hash and 15-minute expiry
+- approve, deny, and resuming after a simulated restart
+- a turn with two identity queries pauses once, resumes only after both are
+  decided, and runs the approved query exactly once
+- missing reviewers, self-approval, expired requests, repeated decisions,
+  wrong-agent resumes, and tampered SQL are rejected
+- the agent's read-only connection cannot write decisions
+
+`ApprovalCheckTests` and `test_mcp_tools.py` cover the MCP server's checks: an
+approval for another query, row limit, run, or agent is rejected, as are an
+expired, denied, or unknown approval, and none of these reach Snowflake.
 
 `AgentAnswerTests` in the same file asks both agents real questions with Claude.
 It costs API tokens, so it is opt-in and needs `ANTHROPIC_API_KEY` in `.env`:
@@ -253,3 +399,10 @@ Expected answers are computed from Snowflake at run time:
 3. Top 3 prescribers of Atorvastatin Calcium: the analyst says the names are
    masked and returns none. The field insights agent pauses for approval, which
    the test grants, and then names all three.
+
+`tests\test_telemetry.py` uses an in-memory exporter to check span nesting and
+attributes: tokens, approvals, denials, tool and model errors, and the Snowflake
+span's identity, policy, and result fields. With `RUN_SNOWFLAKE_INTEGRATION=1`, it
+also runs an agent against the real MCP server. It follows the server's
+`snowflake.query` span, written to a span file, back across the process boundary
+through `execute_tool` and `invoke_agent` to `request`.

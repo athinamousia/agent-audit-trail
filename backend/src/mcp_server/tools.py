@@ -8,17 +8,26 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
 import sqlglot
 from mcp.server.mcpserver.exceptions import ToolError
+from opentelemetry.trace import SpanKind
 from snowflake.connector.errors import Error as SnowflakeError
 from sqlglot import exp
 from sqlglot.errors import ParseError, SqlglotError
 
+from mcp_server.approvals import (
+    APPROVAL_ID_PATTERN,
+    DecisionReader,
+    check_approval,
+    decisions_db,
+)
 from mcp_server.snowflake_client import DATABASE, AgentIdentity, connect, current_agent
+from telemetry import tracing as otel
+from telemetry.tracing import traced
 
 SENSITIVE_COLUMNS = frozenset(
     {"PRSCRBR_NPI", "PRSCRBR_LAST_ORG_NAME", "PRSCRBR_FIRST_NAME"}
@@ -31,10 +40,10 @@ ALLOW = "allow"
 ALLOW_MASKED = "allow_masked"
 ALLOW_APPROVED = "allow_approved"
 DENY_APPROVAL_REQUIRED = "deny_approval_required"
+DENY_APPROVAL_INVALID = "deny_approval_invalid"
 
 AUDIT_LOGGER = logging.getLogger("agent_audit")
 TRACE_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-APPROVER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,63}")
 IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 FORBIDDEN_NODES = (exp.DML, exp.DDL, exp.Command, exp.Drop, exp.Into)
 
@@ -53,9 +62,7 @@ class QueryPlan:
     row_limit: int
 
 
-def plan_query(
-    sql: str, agent: AgentIdentity, row_limit: int, approved_by: str | None = None
-) -> QueryPlan:
+def plan_query(sql: str, agent: AgentIdentity, row_limit: int) -> QueryPlan:
     """Validate a query and work out what it touches, the decision, and the SQL to run."""
     try:
         statements = sqlglot.parse(sql, read="snowflake")
@@ -80,22 +87,17 @@ def plan_query(
         tables=tables,
         columns=tuple(sorted(columns)),
         sensitive_columns=tuple(sorted(sensitive)),
-        decision=decide(agent, sensitive, approved_by),
+        decision=decide(agent, sensitive),
         row_limit=row_limit,
     )
 
 
-def decide(
-    agent: AgentIdentity,
-    sensitive_columns: frozenset[str] | set[str],
-    approved_by: str | None = None,
-) -> str:
+def decide(agent: AgentIdentity, sensitive_columns: frozenset[str] | set[str]) -> str:
+    """The decision before any approval; `run_query` upgrades it with a valid approval."""
     if not sensitive_columns:
         return ALLOW
     if agent.sensitive_access == "masked":
         return ALLOW_MASKED
-    if approved_by:
-        return ALLOW_APPROVED
     return DENY_APPROVAL_REQUIRED
 
 
@@ -153,6 +155,7 @@ def _json_safe(value: Any) -> Any:
 
 @contextmanager
 def _audited(tool: str, agent: AgentIdentity, trace_id: str) -> Iterator[dict[str, Any]]:
+    """Audit one tool call: a JSON audit line plus a span with the same facts."""
     event: dict[str, Any] = {
         "event": "mcp_tool_call",
         "tool": tool,
@@ -161,23 +164,56 @@ def _audited(tool: str, agent: AgentIdentity, trace_id: str) -> Iterator[dict[st
         "trace_id": trace_id,
     }
     start = time.perf_counter()
-    try:
-        yield event
-    except QueryRejected as exc:
-        event.update(status="rejected", error=str(exc))
-        raise
-    except SnowflakeError as exc:
-        event.update(status="error", error=type(exc).__name__, error_code=exc.errno)
-        raise ToolError(f"Snowflake error: {exc}") from exc
-    except Exception as exc:
-        event.update(status="error", error=type(exc).__name__)
-        raise
-    else:
-        event["status"] = "ok"
-    finally:
-        event["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        event["timestamp"] = datetime.now(UTC).isoformat()
-        AUDIT_LOGGER.info(json.dumps(event, default=str))
+    with traced(
+        f"snowflake.query {tool}",
+        kind=SpanKind.CLIENT,
+        attributes={
+            otel.DB_SYSTEM: "snowflake",
+            otel.DB_NAMESPACE: DATABASE,
+            otel.AGENT: agent.name,
+            otel.SNOWFLAKE_USER: agent.user,
+            otel.SNOWFLAKE_ROLE: agent.role,
+            otel.TOOL: tool,
+            otel.TRACE_ID: trace_id,
+        },
+        passthrough=(ToolError,),
+    ) as span:
+        try:
+            yield event
+        except QueryRejected as exc:
+            event.update(status="rejected", error=str(exc))
+            otel.record_error(span, "rejected")
+            raise
+        except SnowflakeError as exc:
+            event.update(status="error", error=type(exc).__name__, error_code=exc.errno)
+            otel.record_error(span, exc)
+            raise ToolError(f"Snowflake error: {exc}") from exc
+        except Exception as exc:
+            event.update(status="error", error=type(exc).__name__)
+            raise
+        else:
+            event["status"] = "ok"
+        finally:
+            event["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
+            event["timestamp"] = datetime.now(UTC).isoformat()
+            AUDIT_LOGGER.info(json.dumps(event, default=str))
+            otel.set_attributes(
+                span,
+                {
+                    otel.TABLES: event.get("tables"),
+                    otel.COLUMNS: event.get("columns"),
+                    otel.SENSITIVE_COLUMNS: event.get("sensitive_columns"),
+                    otel.DECISION: event.get("decision"),
+                    otel.APPROVED_BY: event.get("approved_by"),
+                    otel.APPROVED_BY_SELF_DECLARED: event.get("approved_by_self_declared"),
+                    otel.APPROVAL_ID: event.get("approval_id"),
+                    otel.APPROVAL_EXPIRES_AT: event.get("approval_expires_at"),
+                    otel.ROWS_RETURNED: event.get("row_count"),
+                    otel.QUERY_ID: event.get("query_id"),
+                    otel.STATUS: event["status"],
+                    "snowflake.error_code": event.get("error_code"),
+                },
+            )
 
 
 def list_tables(trace_id: str | None = None) -> dict[str, Any]:
@@ -257,7 +293,7 @@ def run_query(
     sql: str,
     trace_id: str | None = None,
     limit: int = DEFAULT_ROW_LIMIT,
-    approved_by: str | None = None,
+    approval_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one read-only SELECT as this agent's own Snowflake service account.
 
@@ -268,8 +304,8 @@ def run_query(
         sql: A single SELECT statement in Snowflake SQL.
         trace_id: Optional ID that links this call to an agent trace; generated if omitted.
         limit: Maximum rows to return (1-1000, default 100).
-        approved_by: Reviewer who approved a sensitive query. Set by the agent
-            runtime after human approval, never by the model.
+        approval_id: Approval for a sensitive query. Set by the agent runtime
+            after a reviewer decides, never by the model.
     """
     agent = current_agent()
     trace_id = _resolve_trace_id(trace_id)
@@ -277,9 +313,9 @@ def run_query(
         event["sql_sha256"] = hashlib.sha256(sql.encode()).hexdigest()
         if not 1 <= limit <= MAX_ROW_LIMIT:
             raise QueryRejected(f"limit must be between 1 and {MAX_ROW_LIMIT}")
-        if approved_by is not None and not APPROVER_PATTERN.fullmatch(approved_by):
-            raise QueryRejected("approved_by must be 1-64 letters, digits, spaces, or ._@-")
-        plan = plan_query(sql, agent, limit, approved_by)
+        if approval_id is not None and not APPROVAL_ID_PATTERN.fullmatch(approval_id):
+            raise QueryRejected("approval_id must be 1-64 letters, digits, or -")
+        plan = plan_query(sql, agent, limit)
         event.update(
             tables=list(plan.tables),
             columns=list(plan.columns),
@@ -287,16 +323,35 @@ def run_query(
             decision=plan.decision,
             row_limit=plan.row_limit,
         )
+        approval = None
+        if plan.decision == DENY_APPROVAL_REQUIRED and approval_id is not None:
+            # Check the reviewer's decision ourselves (read-only); the client only names it.
+            event["approval_id"] = approval_id
+            approval = DecisionReader(decisions_db()).get(approval_id)
+            problem = check_approval(approval, agent=agent.name, trace_id=trace_id, sql=plan.sql)
+            if problem:
+                event["decision"] = DENY_APPROVAL_INVALID
+                raise QueryRejected(f"Approval {approval_id} {problem}; the query was not run")
+            plan = replace(plan, decision=ALLOW_APPROVED)
+            event.update(
+                decision=ALLOW_APPROVED,
+                approved_by=approval.reviewer,
+                approved_by_self_declared=not approval.reviewer_verified,
+                approval_expires_at=approval.expires_at,
+            )
         if plan.decision == DENY_APPROVAL_REQUIRED:
             raise QueryRejected(
                 "Query touches sensitive columns "
                 f"({', '.join(plan.sensitive_columns)}) and requires human approval"
             )
-        # Record the approver only when the approval is what allowed the query.
-        approver = approved_by if plan.decision == ALLOW_APPROVED else None
-        if approver:
-            event["approved_by"] = approver
-        with connect(agent, trace_id, "run_query", approved_by=approver) as connection:
+        approver = approval.reviewer if approval else None
+        with connect(
+            agent,
+            trace_id,
+            "run_query",
+            approved_by=approver,
+            approval_id=approval_id if approval else None,
+        ) as connection:
             cursor = connection.cursor()
             cursor.execute(plan.sql)
             rows = cursor.fetchmany(plan.row_limit)
@@ -307,6 +362,8 @@ def run_query(
         "trace_id": trace_id,
         "decision": plan.decision,
         "approved_by": approver,
+        "approved_by_self_declared": (not approval.reviewer_verified) if approval else None,
+        "approval_id": approval_id if approval else None,
         "tables": list(plan.tables),
         "sensitive_columns": list(plan.sensitive_columns),
         "columns": columns,

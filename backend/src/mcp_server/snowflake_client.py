@@ -52,11 +52,19 @@ def current_agent() -> AgentIdentity:
 
 
 def query_tag(
-    agent: AgentIdentity, trace_id: str, tool: str, approved_by: str | None = None
+    agent: AgentIdentity,
+    trace_id: str,
+    tool: str,
+    approved_by: str | None = None,
+    approval_id: str | None = None,
 ) -> str:
     tag = {"agent": agent.name, "trace_id": trace_id, "tool": tool}
     if approved_by:
         tag["approved_by"] = approved_by
+        # Reviewer names are self-declared, not authenticated.
+        tag["approver_verified"] = False
+    if approval_id:
+        tag["approval_id"] = approval_id
     return json.dumps(tag, separators=(",", ":"))
 
 
@@ -66,7 +74,11 @@ def default_key_file(user: str) -> Path:
 
 
 def connect(
-    agent: AgentIdentity, trace_id: str, tool: str, approved_by: str | None = None
+    agent: AgentIdentity,
+    trace_id: str,
+    tool: str,
+    approved_by: str | None = None,
+    approval_id: str | None = None,
 ) -> SnowflakeConnection:
     account = os.environ.get("SNOWFLAKE_ACCOUNT")
     if not account:
@@ -84,7 +96,7 @@ def connect(
         authenticator="SNOWFLAKE_JWT",
         private_key_file=str(key_path),
         session_parameters={
-            "QUERY_TAG": query_tag(agent, trace_id, tool, approved_by),
+            "QUERY_TAG": query_tag(agent, trace_id, tool, approved_by, approval_id),
             "STATEMENT_TIMEOUT_IN_SECONDS": STATEMENT_TIMEOUT_SECONDS,
         },
         login_timeout=30,

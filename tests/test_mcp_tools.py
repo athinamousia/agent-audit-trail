@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -15,13 +16,14 @@ from snowflake.connector.errors import ProgrammingError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend" / "src"))
 
-from mcp_server import snowflake_client, tools  # noqa: E402
+from mcp_server import approvals, snowflake_client, tools  # noqa: E402
 from mcp_server.snowflake_client import AGENTS  # noqa: E402
 from mcp_server.tools import QueryRejected, plan_query  # noqa: E402
 
 ANALYST = AGENTS["market-analyst-agent"]
 FIELD = AGENTS["field-insights-agent"]
 TABLE = "PRESCRIBING.PRESCRIBER_DRUG"
+RAW_SQL = f"SELECT prscrbr_npi FROM {TABLE}"
 
 
 class PlanQueryTests(unittest.TestCase):
@@ -103,6 +105,29 @@ class RunQueryTests(unittest.TestCase):
         connection.__enter__.return_value.cursor.return_value = self.cursor
         self.connect = patch.object(tools, "connect", return_value=connection).start()
         self.addCleanup(patch.stopall)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.decisions_db = Path(directory.name) / "decisions.sqlite"
+        patch.dict(os.environ, {"AGENT_DECISIONS_DB": str(self.decisions_db)}).start()
+
+    def approve(self, agent, sql, trace_id, *, approved=True, limit=100):
+        """Record a reviewer decision for `sql` as the approve command would."""
+        request = approvals.new_request(
+            id=str(uuid4()),
+            interrupt_id="i1",
+            tool_call_id="c1",
+            agent=agent.name,
+            trace_id=trace_id,
+            sql=plan_query(sql, agent, limit).sql,
+            sensitive_columns=["PRSCRBR_NPI"],
+            tables=[TABLE],
+            trace_context={},
+            requested_by="alice",
+        )
+        writer = approvals.DecisionWriter(self.decisions_db)
+        self.addCleanup(writer.close)
+        writer.record(request, approved=approved, reviewer="Jane Doe")
+        return request.id
 
     def run_as(self, agent, *args, **kwargs):
         with patch.object(tools, "current_agent", return_value=agent):
@@ -117,7 +142,9 @@ class RunQueryTests(unittest.TestCase):
         result, event = self.run_as(
             ANALYST, f"SELECT gnrc_name, tot_clms FROM {TABLE}", "trace-1", 50
         )
-        self.connect.assert_called_once_with(ANALYST, "trace-1", "run_query", approved_by=None)
+        self.connect.assert_called_once_with(
+            ANALYST, "trace-1", "run_query", approved_by=None, approval_id=None
+        )
         self.cursor.execute.assert_called_once_with(
             f"SELECT gnrc_name, tot_clms FROM {TABLE} LIMIT 50"
         )
@@ -169,25 +196,58 @@ class RunQueryTests(unittest.TestCase):
         self.connect.assert_not_called()
 
     def test_approved_sensitive_query_runs_and_records_approver(self):
-        sql = "SELECT prscrbr_npi FROM PRESCRIBING.PRESCRIBER_DRUG"
-        result, event = self.run_as(FIELD, sql, "trace-3", approved_by="Jane Doe")
+        approval_id = self.approve(FIELD, RAW_SQL, "trace-3")
+        result, event = self.run_as(FIELD, RAW_SQL, "trace-3", approval_id=approval_id)
         self.assertEqual(result["decision"], tools.ALLOW_APPROVED)
-        self.assertEqual(result["approved_by"], "Jane Doe")
+        self.assertEqual(
+            (result["approved_by"], result["approved_by_self_declared"], result["approval_id"]),
+            ("Jane Doe", True, approval_id),
+        )
         self.assertEqual((event["decision"], event["approved_by"]), (tools.ALLOW_APPROVED, "Jane Doe"))
-        self.connect.assert_called_once_with(FIELD, "trace-3", "run_query", approved_by="Jane Doe")
+        self.assertTrue(event["approved_by_self_declared"])
+        self.connect.assert_called_once_with(
+            FIELD, "trace-3", "run_query", approved_by="Jane Doe", approval_id=approval_id
+        )
 
-    def test_approver_is_recorded_only_when_it_allowed_the_query(self):
+    def test_approval_must_match_the_query_run_and_time(self):
+        approval_id = self.approve(FIELD, RAW_SQL, "trace-3")
+        later = approvals.now() + approvals.APPROVAL_TTL
+        cases = (
+            ("different query", FIELD, f"SELECT prscrbr_first_name FROM {TABLE}", "trace-3", None),
+            ("different limit", FIELD, RAW_SQL, "trace-3", None, 5),
+            ("another run", FIELD, RAW_SQL, "trace-4", None),
+            ("expired", FIELD, RAW_SQL, "trace-3", later),
+            ("unknown approval", FIELD, RAW_SQL, "trace-3", None, 100, "no-such-approval"),
+        )
+        for name, agent, sql, trace_id, at, *rest in cases:
+            limit = rest[0] if rest else 100
+            approval = rest[1] if len(rest) > 1 else approval_id
+            with self.subTest(name), patch.object(approvals, "now", return_value=at or approvals.now()):
+                result, event = self.run_as(agent, sql, trace_id, limit, approval_id=approval)
+                self.assertIsNone(result)
+                self.assertEqual((event["status"], event["decision"]), ("rejected", tools.DENY_APPROVAL_INVALID))
+        self.connect.assert_not_called()
+
+    def test_denied_approval_does_not_run_the_query(self):
+        approval_id = self.approve(FIELD, RAW_SQL, "trace-3", approved=False)
+        result, event = self.run_as(FIELD, RAW_SQL, "trace-3", approval_id=approval_id)
+        self.assertIsNone(result)
+        self.assertIn("was denied", event["error"])
+        self.connect.assert_not_called()
+
+    def test_approval_is_ignored_when_it_does_not_change_the_decision(self):
+        approval_id = self.approve(FIELD, RAW_SQL, "trace-3")
         for agent, sql in (
             (ANALYST, f"SELECT prscrbr_npi FROM {TABLE}"),
-            (FIELD, "SELECT gnrc_name FROM PRESCRIBING.PRESCRIBER_DRUG"),
+            (FIELD, f"SELECT gnrc_name FROM {TABLE}"),
         ):
             with self.subTest(agent=agent.name, sql=sql):
                 self.connect.reset_mock()
-                result, event = self.run_as(agent, sql, approved_by="Jane Doe")
+                result, event = self.run_as(agent, sql, "trace-3", approval_id=approval_id)
                 self.assertIsNone(result["approved_by"])
                 self.assertNotIn("approved_by", event)
                 self.assertIsNone(self.connect.call_args.kwargs["approved_by"])
-        _, event = self.run_as(FIELD, f"SELECT prscrbr_npi FROM {TABLE}", approved_by="x'; --")
+        _, event = self.run_as(FIELD, RAW_SQL, approval_id="x'; --")
         self.assertEqual(event["status"], "rejected")
 
     def test_snowflake_errors_reach_agent_and_are_logged(self):
@@ -227,12 +287,14 @@ class SnowflakeClientTests(unittest.TestCase):
                     )
                     self.assertNotIn(" ", tag)
         self.assertEqual(
-            json.loads(snowflake_client.query_tag(FIELD, "trace-1", "run_query", "Jane Doe")),
+            json.loads(snowflake_client.query_tag(FIELD, "trace-1", "run_query", "Jane Doe", "a1")),
             {
                 "agent": FIELD.name,
                 "trace_id": "trace-1",
                 "tool": "run_query",
                 "approved_by": "Jane Doe",
+                "approver_verified": False,
+                "approval_id": "a1",
             },
         )
 

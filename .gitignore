@@ -5,3 +5,4 @@ rsa_key.pub
 *.p8
 __pycache__/
 *.pyc
+.agent_state/

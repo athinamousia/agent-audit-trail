@@ -1,10 +1,15 @@
 import asyncio
+import gc
 import os
+import sqlite3
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from dotenv import load_dotenv
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -17,6 +22,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend" / "src"))
 from agents import graph  # noqa: E402
 from agents.profiles import FIELD_INSIGHTS, MARKET_ANALYST, PROFILES  # noqa: E402
 from mcp_server import snowflake_client  # noqa: E402
+from mcp_server.approvals import (  # noqa: E402
+    APPROVAL_TTL,
+    Decision,
+    DecisionReader,
+    DecisionWriter,
+    RequestStore,
+    check_approval,
+    sql_hash,
+    state_paths,
+)
 
 RAW = "PRESCRIBING.PRESCRIBER_DRUG"
 DRUG = "Atorvastatin Calcium"
@@ -58,7 +73,7 @@ def fake_run_query(received: list[dict]) -> StructuredTool:
             "sql": {"type": "string"},
             "limit": {"type": "integer"},
             "trace_id": {"type": "string"},
-            "approved_by": {"type": "string"},
+            "approval_id": {"type": "string"},
         },
         "required": ["sql"],
     }
@@ -67,7 +82,20 @@ def fake_run_query(received: list[dict]) -> StructuredTool:
     )
 
 
-class AgentLoopTests(unittest.TestCase):
+class IsolatedState(unittest.TestCase):
+    """Gives each test its own approval state directory (AGENT_STATE_DIR)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_dir = Path(directory.name)
+        patcher = patch.dict(os.environ, {"AGENT_STATE_DIR": str(self.state_dir)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.paths = state_paths(self.state_dir)
+
+
+class AgentLoopTests(IsolatedState):
     def test_model_calls_tools_in_a_loop_until_it_answers(self):
         received = []
 
@@ -101,35 +129,39 @@ class AgentLoopTests(unittest.TestCase):
             asyncio.run(graph.ask(agent, "q", trace_id="bad id'"))
 
 
-class ApprovalTests(unittest.TestCase):
-    def run_query_as(self, profile, sql, decision=None):
+class ApprovalTests(IsolatedState):
+    def run_query_as(self, profile, sql, decision=None, requested_by=None, trace_id="run-trace"):
         received, requests = [], []
         model = scripted_model(
-            ("run_query", {"sql": sql, "trace_id": "model-chosen", "approved_by": "model-forged"})
+            ("run_query", {"sql": sql, "trace_id": "model-chosen", "approval_id": "model-forged"})
         )
         agent = graph.build_graph(profile, model, [fake_run_query(received)])
         kwargs = {}
         if decision is not None:
             kwargs["approve"] = lambda request: requests.append(request) or decision
-        result = asyncio.run(graph.ask(agent, "q", trace_id="run-trace", **kwargs))
+        result = asyncio.run(
+            graph.ask(agent, "q", trace_id=trace_id, requested_by=requested_by, **kwargs)
+        )
         return result, received, requests, model
 
     def test_runtime_args_are_hidden_from_the_model(self):
         _, _, _, model = self.run_query_as(MARKET_ANALYST, f"SELECT 1 FROM {RAW}")
         self.assertEqual(model.bound_tools, {"run_query": ["sql", "limit"]})
 
-    def test_identity_query_pauses_and_runs_with_the_approver(self):
+    def test_identity_query_pauses_and_runs_with_the_approval_id(self):
         sql = f"SELECT PRSCRBR_LAST_ORG_NAME FROM {RAW}"
         result, received, requests, _ = self.run_query_as(
-            FIELD_INSIGHTS, sql, {"approved": True, "approver": "Jane Doe"}
+            FIELD_INSIGHTS, sql, {"approved": True, "approver": "Jane Doe"}, requested_by="alice"
         )
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["sensitive_columns"], ["PRSCRBR_LAST_ORG_NAME"])
-        self.assertEqual(requests[0]["trace_id"], "run-trace")
+        (request,) = requests
+        self.assertEqual(request["sensitive_columns"], ["PRSCRBR_LAST_ORG_NAME"])
+        self.assertEqual((request["trace_id"], request["requested_by"]), ("run-trace", "alice"))
+        # The model's forged approval ID is replaced by the real one.
         self.assertEqual(
-            received, [{"sql": sql, "trace_id": "run-trace", "approved_by": "Jane Doe"}]
+            received, [{"sql": sql, "trace_id": "run-trace", "approval_id": request["approval_id"]}]
         )
-        self.assertEqual(result.approvals[0]["approver"], "Jane Doe")
+        decision = DecisionReader(self.paths.decisions_db).get(request["approval_id"])
+        self.assertEqual((decision.reviewer, decision.reviewer_verified), ("Jane Doe", False))
         self.assertEqual(result.answer, "done")
 
     def test_denied_identity_query_never_runs(self):
@@ -157,9 +189,229 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(received, [{"sql": sql, "trace_id": "run-trace"}])
                 self.assertEqual(result.approvals, [])
 
-    def test_approval_needs_a_valid_approver(self):
-        with self.assertRaisesRegex(ValueError, "approver"):
-            self.run_query_as(FIELD_INSIGHTS, f"SELECT PRSCRBR_NPI FROM {RAW}", {"approved": True})
+    def test_approval_needs_a_reviewer_and_cannot_be_self_approval(self):
+        sql = f"SELECT PRSCRBR_NPI FROM {RAW}"
+        with self.assertRaisesRegex(ValueError, "reviewer name is required"):
+            self.run_query_as(FIELD_INSIGHTS, sql, {"approved": True})
+        with self.assertRaisesRegex(ValueError, "cannot approve"):
+            self.run_query_as(
+                FIELD_INSIGHTS,
+                sql,
+                {"approved": True, "approver": "Alice"},
+                requested_by="alice",
+                trace_id="run-trace-2",
+            )
+
+
+class PendingApprovalTests(IsolatedState):
+    """The run pauses, the request is stored, the approver decides, and the run resumes."""
+
+    SQL = f"SELECT PRSCRBR_LAST_ORG_NAME FROM {RAW}"
+
+    def setUp(self):
+        super().setUp()
+        self.received: list[dict] = []
+        # One event loop per test, as a long-running server would have.
+        self.runner = asyncio.Runner()
+        self.addCleanup(self.runner.close)
+        self.requests = RequestStore(self.paths.requests_db)
+        self.addCleanup(self.requests.close)
+        self.decisions = DecisionReader(self.paths.decisions_db)
+
+    def agent(self, model, checkpointer=None):
+        return graph.build_graph(
+            FIELD_INSIGHTS, model, [fake_run_query(self.received)], checkpointer=checkpointer
+        )
+
+    def paused_agent(self, *sql, requested_by="alice"):
+        tool_calls = [
+            {"name": "run_query", "args": {"sql": s}, "id": f"call-{i}"} for i, s in enumerate(sql)
+        ]
+        model = ScriptedModel(messages=iter([AIMessage("", tool_calls=tool_calls), AIMessage("done")]))
+        agent = self.agent(model)
+        result = self.runner.run(
+            graph.start(
+                agent, "q", requests=self.requests, trace_id="run-1", requested_by=requested_by
+            )
+        )
+        return agent, result
+
+    def decide(self, request, approved=True, reviewer="Jane Doe", **kwargs):
+        """What the approve and deny commands do: record a decision with the writer."""
+        writer = DecisionWriter(self.paths.decisions_db)
+        try:
+            return writer.record(request, approved=approved, reviewer=reviewer, **kwargs)
+        finally:
+            writer.close()
+
+    def resume(self, agent):
+        return self.runner.run(
+            graph.resume(agent, "run-1", requests=self.requests, decisions=self.decisions)
+        )
+
+    def test_identity_query_pauses_and_stores_a_hashed_expiring_request(self):
+        _, result = self.paused_agent(self.SQL)
+
+        self.assertEqual((result.status, result.answer), (graph.PENDING_APPROVAL, ""))
+        self.assertEqual(self.received, [], "The query must not run before approval")
+        (pending,) = self.requests.list()
+        self.assertEqual(result.pending, [pending])
+        self.assertEqual(
+            (pending.agent, pending.trace_id, pending.sensitive_columns, pending.tables, pending.requested_by),
+            (FIELD_INSIGHTS.name, "run-1", ["PRSCRBR_LAST_ORG_NAME"], [RAW], "alice"),
+        )
+        self.assertEqual(pending.sql_hash, sql_hash(pending.sql))
+        requested = datetime.fromisoformat(pending.requested_at)
+        self.assertEqual(datetime.fromisoformat(pending.expires_at) - requested, APPROVAL_TTL)
+        self.assertIsNone(self.decisions.get(pending.id))
+
+    def test_approve_resumes_and_runs_the_query_with_its_approval(self):
+        agent, result = self.paused_agent(self.SQL)
+        request = result.pending[0]
+        decision = self.decide(request)
+        resumed = self.resume(agent)
+
+        self.assertEqual((resumed.status, resumed.answer), (graph.COMPLETED, "done"))
+        self.assertEqual(
+            self.received, [{"sql": self.SQL, "trace_id": "run-1", "approval_id": request.id}]
+        )
+        self.assertEqual((decision.sql_hash, decision.reviewer_verified), (request.sql_hash, False))
+        self.assertLessEqual(decision.expires_at, request.expires_at)
+        self.assertIsNotNone(self.requests.get(request.id).resumed_at)
+
+    def test_deny_resumes_without_running_the_query(self):
+        agent, result = self.paused_agent(self.SQL)
+        self.decide(result.pending[0], approved=False, reason="not needed")
+        resumed = self.resume(agent)
+
+        self.assertEqual(resumed.status, graph.COMPLETED)
+        self.assertEqual(self.received, [])
+        denial = next(m for m in resumed.messages if m.type == "tool")
+        self.assertEqual(denial.status, "error")
+        self.assertIn("not needed", denial.content)
+
+    def test_run_resumes_after_a_restart_from_persistent_state(self):
+        model = ScriptedModel(
+            messages=iter(
+                [AIMessage("", tool_calls=[{"name": "run_query", "args": {"sql": self.SQL}, "id": "c1"}])]
+            )
+        )
+
+        async def first_process():
+            async with graph.persistent_state(self.state_dir) as state:
+                return await graph.start(
+                    self.agent(model, state.checkpointer), "q", requests=state.requests, trace_id="run-1"
+                )
+
+        async def second_process(approval_id):
+            # A new agent, model, store, and checkpointer, as after a restart.
+            async with graph.persistent_state(self.state_dir) as state:
+                self.decide(state.requests.get(approval_id))
+                agent = self.agent(ScriptedModel(messages=iter([AIMessage("done")])), state.checkpointer)
+                return await graph.resume(
+                    agent, "run-1", requests=state.requests, decisions=state.decisions
+                )
+
+        paused = asyncio.run(first_process())
+        self.assertEqual(paused.status, graph.PENDING_APPROVAL)
+        resumed = asyncio.run(second_process(paused.pending[0].id))
+        self.assertEqual((resumed.status, resumed.answer), (graph.COMPLETED, "done"))
+        self.assertEqual(self.received[0]["approval_id"], paused.pending[0].id)
+
+    def test_run_resumes_only_when_every_request_is_decided(self):
+        other_sql = f"SELECT PRSCRBR_NPI FROM {RAW}"
+        agent, result = self.paused_agent(self.SQL, other_sql)
+        first, second = result.pending
+
+        self.decide(first)
+        waiting = self.resume(agent)
+        self.assertEqual((waiting.status, waiting.pending), (graph.PENDING_APPROVAL, [second]))
+        self.assertEqual(self.received, [])
+
+        self.decide(second, approved=False)
+        done = self.resume(agent)
+        self.assertEqual(done.status, graph.COMPLETED)
+        # Only the approved query ran, exactly once, with its own approval.
+        self.assertEqual(
+            self.received, [{"sql": self.SQL, "trace_id": "run-1", "approval_id": first.id}]
+        )
+        denial = next(m for m in done.messages if m.type == "tool" and m.status == "error")
+        self.assertEqual(denial.tool_call_id, second.tool_call_id)
+
+    def test_decisions_are_checked(self):
+        agent, result = self.paused_agent(self.SQL)
+        request = result.pending[0]
+        with self.assertRaisesRegex(ValueError, "reviewer name is required"):
+            self.decide(request, reviewer="")
+        with self.assertRaisesRegex(ValueError, "cannot approve"):
+            self.decide(request, reviewer="ALICE")
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.decide(request, at=datetime.fromisoformat(request.expires_at))
+        with self.assertRaisesRegex(ValueError, "waiting for approval"):
+            self.runner.run(graph.start(agent, "q2", requests=self.requests, trace_id="run-1"))
+        analyst = graph.build_graph(MARKET_ANALYST, ScriptedModel(messages=iter([])), [])
+        with self.assertRaisesRegex(ValueError, "belongs to"):
+            self.runner.run(
+                graph.resume(analyst, "run-1", requests=self.requests, decisions=self.decisions)
+            )
+
+        self.decide(request)
+        with self.assertRaisesRegex(ValueError, "already been decided"):
+            self.decide(request, approved=False)
+        # A request whose SQL was changed after the hash was taken cannot be decided.
+        tampered = replace(request, id="tampered", sql=request.sql.replace("LIMIT 100", "LIMIT 999"))
+        with self.assertRaisesRegex(ValueError, "does not match its SQL"):
+            self.decide(tampered)
+
+    def test_agent_cannot_write_decisions(self):
+        self.decide(self.paused_agent(self.SQL)[1].pending[0])
+        db = self.decisions._connect()
+        self.addCleanup(db.close)
+        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+            db.execute("UPDATE decisions SET approved = 1, reviewer = 'agent'")
+
+
+class ApprovalCheckTests(unittest.TestCase):
+    """`check_approval` is what the MCP server runs before an identity query."""
+
+    def decision(self, **overrides):
+        values = {
+            "approval_id": "a1",
+            "agent": FIELD_INSIGHTS.name,
+            "trace_id": "t1",
+            "sql_hash": sql_hash("SELECT 1"),
+            "approved": True,
+            "reviewer": "Jane Doe",
+            "reviewer_verified": False,
+            "requested_by": "alice",
+            "reason": None,
+            "decided_at": "2026-01-01T00:00:00+00:00",
+            "expires_at": "2026-01-01T00:15:00+00:00",
+        }
+        return Decision(**{**values, **overrides})
+
+    def check(self, decision, sql="SELECT 1", minute=5):
+        return check_approval(
+            decision,
+            agent=FIELD_INSIGHTS.name,
+            trace_id="t1",
+            sql=sql,
+            at=datetime(2026, 1, 1, 0, minute, tzinfo=UTC),
+        )
+
+    def test_only_a_matching_unexpired_approval_allows_the_query(self):
+        self.assertIsNone(self.check(self.decision()))
+        cases = {
+            "was not found": self.check(None),
+            "was denied": self.check(self.decision(approved=False)),
+            "belongs to market-analyst-agent": self.check(self.decision(agent=MARKET_ANALYST.name)),
+            "belongs to another run": self.check(self.decision(trace_id="t2")),
+            "different query": self.check(self.decision(), sql="SELECT 2"),
+            "expired": self.check(self.decision(), minute=15),
+        }
+        for expected, problem in cases.items():
+            with self.subTest(expected=expected):
+                self.assertIn(expected, problem)
 
 
 class ProfileTests(unittest.TestCase):
@@ -195,7 +447,7 @@ class ProfileTests(unittest.TestCase):
     os.environ.get("RUN_SNOWFLAKE_INTEGRATION") == "1",
     "Set RUN_SNOWFLAKE_INTEGRATION=1 to run live Snowflake tests",
 )
-class AgentIntegrationTests(unittest.TestCase):
+class AgentIntegrationTests(IsolatedState):
     """Runs each profile against the real MCP server with a scripted model."""
 
     @classmethod
@@ -242,6 +494,48 @@ class AgentIntegrationTests(unittest.TestCase):
         self.assertEqual((content["decision"], content["approved_by"]), ("allow_approved", "it-reviewer"))
         self.assertIsNotNone(content["rows"][0][0], "Field insights must see unmasked names")
 
+    def test_stored_approval_is_resumed_by_a_later_request(self):
+        sql = f"SELECT PRSCRBR_LAST_ORG_NAME FROM {RAW} LIMIT 1"
+        models = iter(
+            [
+                scripted_model(("run_query", {"sql": sql})),
+                ScriptedModel(messages=iter([AIMessage("done")])),
+            ]
+        )
+        with patch.object(graph, "default_model", lambda: next(models)):
+
+            async def ask_request():
+                async with graph.persistent_state(self.state_dir) as state:
+                    return await graph.handle_request(
+                        FIELD_INSIGHTS.name, "q", user="alice", approve=None, state=state
+                    )
+
+            async def decide_request(approval_id, reviewer):
+                async with graph.persistent_state(self.state_dir) as state:
+                    return await graph.handle_decision(
+                        approval_id, approved=True, reviewer=reviewer, state=state
+                    )
+
+            paused = asyncio.run(ask_request())
+            self.assertEqual(paused.status, graph.PENDING_APPROVAL)
+            request = paused.pending[0]
+            self.assertEqual(
+                (request.sensitive_columns, request.requested_by), (["PRSCRBR_LAST_ORG_NAME"], "alice")
+            )
+            with self.assertRaisesRegex(ValueError, "cannot approve"):
+                asyncio.run(decide_request(request.id, "alice"))
+            resumed = asyncio.run(decide_request(request.id, "it-reviewer"))
+
+        self.assertEqual((resumed.status, resumed.trace_id), (graph.COMPLETED, paused.trace_id))
+        (query,) = [m for m in resumed.messages if m.type == "tool"]
+        content = query.artifact["structured_content"]
+        self.assertEqual(
+            (content["decision"], content["approved_by"], content["approved_by_self_declared"]),
+            ("allow_approved", "it-reviewer", True),
+        )
+        self.assertEqual((content["approval_id"], content["trace_id"]), (request.id, paused.trace_id))
+        self.assertIsNotNone(content["rows"][0][0])
+
 
 @unittest.skipUnless(
     os.environ.get("RUN_LLM_INTEGRATION") == "1",
@@ -255,9 +549,16 @@ class AgentAnswerTests(unittest.TestCase):
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
         if not os.environ.get("ANTHROPIC_API_KEY"):
             raise unittest.SkipTest("Set ANTHROPIC_API_KEY")
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        patcher = patch.dict(os.environ, {"AGENT_STATE_DIR": directory.name})
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
         # One loop for the class, so model HTTP clients close on the loop that made them.
         cls.runner = asyncio.Runner()
         cls.addClassCleanup(cls.runner.close)
+        # Cleanups run last-in first-out: free the agents' HTTP clients while the loop is open.
+        cls.addClassCleanup(gc.collect)
         field = snowflake_client.AGENTS[FIELD_INSIGHTS.name]
         with snowflake_client.connect(field, "answer-test-truth", "ground_truth") as connection:
             cursor = connection.cursor()
